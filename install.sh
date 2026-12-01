@@ -421,11 +421,12 @@ dns = [s for s in re.split(r'[,\s]+', dns_in.strip()) if s]
 with open(path) as f:
     c = json.load(f)
 c.setdefault("networks_by_router_mac", {})[mac] = {
-    "label":  label,
-    "ip":     ip,
-    "subnet": mask,
-    "router": router,
-    "dns":    dns,
+    "label":   label,
+    "ip":      ip,
+    "subnet":  mask,
+    "router":  router,
+    "dns":     dns,
+    "enabled": True,
 }
 with open(path, "w") as f:
     json.dump(c, f, indent=2, ensure_ascii=False)
@@ -509,13 +510,14 @@ with open(path) as f:
 nets = c.setdefault("networks_by_router_mac", {})
 if mac not in nets:
     print(f"  '{mac}' not found", file=sys.stderr); sys.exit(1)
-# Re-write with canonical key order: label, ip, subnet, router, dns.
+# Re-write with canonical key order: label, ip, subnet, router, dns, enabled.
 nets[mac] = {
-    "label":  label,
-    "ip":     ip,
-    "subnet": sub,
-    "router": rt,
-    "dns":    dns,
+    "label":   label,
+    "ip":      ip,
+    "subnet":  sub,
+    "router":  rt,
+    "dns":     dns,
+    "enabled": nets[mac].get("enabled", True),
 }
 with open(path, "w") as f:
     json.dump(c, f, indent=2, ensure_ascii=False)
@@ -547,6 +549,53 @@ if mac in nets:
         json.dump(c, f, indent=2, ensure_ascii=False)
     print(f"  removed '{label}' @ {mac}")
 PY
+}
+
+# Print "1" if entry is enabled (default), "0" if disabled.
+network_enabled() {
+  python3 -c '
+import json, sys
+n = json.load(open(sys.argv[1])).get("networks_by_router_mac", {}).get(sys.argv[2], {})
+print("1" if n.get("enabled", True) else "0")
+' "${CONFIG_FILE}" "$1"
+}
+
+# Flip the enabled flag. If the laptop is currently on that router, sync the
+# live Wi-Fi config right away (disable -> DHCP, enable -> static) so the
+# toggle takes effect without waiting for the next network event.
+toggle_network() {
+  local mac="$1" label="$2"
+  local new_state
+  new_state="$(python3 - "${CONFIG_FILE}" "${mac}" <<'PY'
+import json, sys
+path, mac = sys.argv[1:3]
+with open(path) as f: c = json.load(f)
+nets = c.get("networks_by_router_mac", {})
+if mac not in nets:
+    print(f"  '{mac}' not found", file=sys.stderr); sys.exit(1)
+n = nets[mac]
+n["enabled"] = not n.get("enabled", True)
+with open(path, "w") as f:
+    json.dump(c, f, indent=2, ensure_ascii=False)
+print("1" if n["enabled"] else "0")
+PY
+)"
+  local gw cur_mac
+  gw="$(current_gateway || true)"
+  cur_mac="$(current_router_mac "${gw}" || true)"
+  if [[ "${new_state}" == "1" ]]; then
+    echo "  ● '${label}' 활성화 — 이 라우터에 연결되면 고정 IP 를 다시 적용합니다"
+    if [[ "${cur_mac}" == "${mac}" ]]; then
+      echo "  현재 이 라우터에 연결 중 → 고정 IP 즉시 적용"
+      apply_config "${mac}" "${label}" || true
+    fi
+  else
+    echo "  ○ '${label}' 비활성화 — 이 라우터에 연결돼도 DHCP 로 둡니다 (항목은 보존)"
+    if [[ "${cur_mac}" == "${mac}" ]]; then
+      echo "  현재 이 라우터에 연결 중 → DHCP 로 즉시 전환"
+      reset_dhcp || true
+    fi
+  fi
 }
 
 apply_config() {
@@ -594,20 +643,31 @@ print(json.load(open(sys.argv[1])).get("wifi_service", "Wi-Fi"))
 
 action_menu() {
   local mac="$1" label="$2"
+  local state_line toggle_label
+  if [[ "$(network_enabled "${mac}")" == "1" ]]; then
+    state_line="상태: ● 활성 (자동 적용 중)"
+    toggle_label="비활성화 (자동 적용 일시 중지 — 항목은 보존)"
+  else
+    state_line="상태: ○ 비활성 (자동 적용 안 함)"
+    toggle_label="활성화 (자동 적용 재개)"
+  fi
   tui_select_into \
-    "${label} @ ${mac} — 동작 선택 (↑↓, Enter 확정, ESC/Ctrl+C 취소):" \
+    "${label} @ ${mac} — ${state_line}
+동작 선택 (↑↓, Enter 확정, ESC/Ctrl+C 취소):" \
     "" \
     "" \
     "이 설정 적용 (Wi-Fi 에 IP 반영)" \
+    "${toggle_label}" \
     "수정 (IP 설정 변경)" \
     "삭제" \
     "취소"
   if (( TUI_INDEX < 0 )); then return 0; fi
   case "${TUI_INDEX}" in
     0) apply_config "${mac}" "${label}" || true ;;
-    1) edit_network "${mac}" "${label}" || true ;;
-    2) remove_network "${mac}" "${label}" || true ;;
-    3) ;;
+    1) toggle_network "${mac}" "${label}" || true ;;
+    2) edit_network "${mac}" "${label}" || true ;;
+    3) remove_network "${mac}" "${label}" || true ;;
+    4) ;;
   esac
 }
 
@@ -658,7 +718,9 @@ for m, n in c.get("networks_by_router_mac", {}).items():
     sub = n.get("subnet", "")
     rt = n.get("router", "")
     dns = ",".join(n.get("dns", [])) or "-"
-    print(f"{m}\t{label}\t{label}  @ {m}  {ip}/{sub}  gw={rt}  dns={dns}")
+    mark = "●" if n.get("enabled", True) else "○"
+    tail = "" if n.get("enabled", True) else "  [비활성]"
+    print(f"{m}\t{label}\t{mark} {label}  @ {m}  {ip}/{sub}  gw={rt}  dns={dns}{tail}")
 ' "${CONFIG_FILE}")
 
     local options=()

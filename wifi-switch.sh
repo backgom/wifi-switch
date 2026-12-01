@@ -97,6 +97,9 @@ mac = sys.argv[2]
 n = c.get("networks_by_router_mac", {}).get(mac)
 if n is None:
     sys.exit(0)
+if not n.get("enabled", True):
+    print("DISABLED|" + n.get("label", ""))
+    sys.exit(0)
 print("|".join([
     n.get("label", ""),
     n["ip"], n["subnet"], n["router"],
@@ -104,7 +107,11 @@ print("|".join([
 ]))
 ' "${CONFIG_FILE}" "${ROUTER_MAC}")"
 
-if [[ -n "${ENTRY}" ]]; then
+if [[ "${ENTRY}" == DISABLED\|* ]]; then
+  log "match label='${ENTRY#DISABLED|}' router_mac=${ROUTER_MAC} but entry is disabled -> DHCP"
+  networksetup -setdhcp "${WIFI_SERVICE}" >> "${LOG_FILE}" 2>&1
+  networksetup -setdnsservers "${WIFI_SERVICE}" empty >> "${LOG_FILE}" 2>&1
+elif [[ -n "${ENTRY}" ]]; then
   IFS='|' read -r LABEL IP MASK ROUTER DNS_CSV <<< "${ENTRY}"
   log "match label='${LABEL}' router_mac=${ROUTER_MAC} -> static ${IP}/${MASK} gw=${ROUTER}"
   if ! networksetup -setmanual "${WIFI_SERVICE}" "${IP}" "${MASK}" "${ROUTER}" >> "${LOG_FILE}" 2>&1; then
